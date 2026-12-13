@@ -886,5 +886,57 @@ export async function searchPlayers(
     });
   });
 
-  return hits.sort((a, b) => b.endDate.localeCompare(a.endDate));
+  const played = await keepPlayedTournaments(hits);
+  return played.sort((a, b) => b.endDate.localeCompare(a.endDate));
+}
+
+// Pretraga vraća i turnire gde je igrač samo prijavljen (startne liste, "svi prijavljeni",
+// turniri koji još nisu počeli). Zadržavamo samo one gde ima bar jednu odigranu partiju,
+// a usput uzimamo pun naziv turnira (chess-results ga u pretrazi skraćuje).
+
+interface PlayedCheck {
+  played: boolean;
+  tournamentName: string;
+}
+
+const PLAYED_TTL = 10 * 60_000;
+const PLAYED_CONCURRENCY = 8;
+const playedCache = new Map<string, { at: number; check: PlayedCheck }>();
+
+async function checkPlayed(tnr: string, snr: number): Promise<PlayedCheck> {
+  const key = tnr + "|" + snr;
+  const cached = playedCache.get(key);
+  if (cached && Date.now() - cached.at < PLAYED_TTL) return cached.check;
+
+  const html = await fetchHtml(`${BASE}/tnr${tnr}.aspx?lan=1&art=9&snr=${snr}`);
+  const $ = cheerio.load(html);
+  const check: PlayedCheck = {
+    played: parsePlayerResults($).some((game) => game.result !== null),
+    tournamentName: $("title").text().replace("Chess-Results Server Chess-results.com -", "").trim(),
+  };
+  playedCache.set(key, { at: Date.now(), check });
+  return check;
+}
+
+async function keepPlayedTournaments(hits: PlayerSearchHit[]): Promise<PlayerSearchHit[]> {
+  const checked: (PlayerSearchHit | null)[] = new Array(hits.length).fill(null);
+  let next = 0;
+
+  const worker = async () => {
+    while (next < hits.length) {
+      const index = next++;
+      const hit = hits[index];
+      try {
+        const check = await checkPlayed(hit.tournamentId, hit.snr);
+        if (!check.played) continue;
+        checked[index] = { ...hit, tournamentName: check.tournamentName || hit.tournamentName };
+      } catch {
+        // Ako provera ne uspe, bolje prikazati turnir nego ga sakriti
+        checked[index] = hit;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: PLAYED_CONCURRENCY }, worker));
+  return checked.filter((hit): hit is PlayerSearchHit => hit !== null);
 }
