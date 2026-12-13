@@ -247,14 +247,19 @@ export async function scrapeTournamentList(
   fed: string,
   from?: string,
   to?: string,
-  selection = "0"
+  selection = "0",
+  enrich = true
 ): Promise<TournamentListItem[]> {
   const hasDateFilter = Boolean(normalizeDate(from) || normalizeDate(to));
 
   if (hasDateFilter) {
     const html = await fetchTournamentDatabaseHtml(fed, from, to);
     const $ = cheerio.load(html);
-    return parseTournamentDatabaseRows($, fed);
+    const rows = parseTournamentDatabaseRows($, fed);
+    if (!enrich) return rows;
+    // Pretraga po datumu seče nazive na ~50 znakova: pun naziv uzimamo sa stranice turnira
+    const head = await enrichTournaments(rows.slice(0, ENRICH_LIMIT));
+    return [...head, ...rows.slice(ENRICH_LIMIT)];
   }
 
   const html = await fetchFederationHtml(fed, selection || "0");
@@ -300,6 +305,7 @@ export async function scrapeTournamentList(
 // ─── Info sa stranice turnira (datum, mesto, kola, igrači) ──────────────────
 
 interface TournamentInfo {
+  name: string;
   dateFrom: string;
   dateTo: string;
   city: string;
@@ -308,6 +314,7 @@ interface TournamentInfo {
 }
 
 const INFO_TTL = 10 * 60_000;
+const ENRICH_LIMIT = 60;
 const INFO_CONCURRENCY = 10;
 const infoCache = new Map<string, { at: number; info: TournamentInfo }>();
 
@@ -328,6 +335,7 @@ function parseTournamentInfo($: cheerio.CheerioAPI): TournamentInfo {
   const players = Math.max(0, $("table.CRs1").first().find("tr").length - 1);
 
   return {
+    name: $("title").text().replace("Chess-Results Server Chess-results.com -", "").replace(/\s+/g, " ").trim(),
     dateFrom,
     dateTo,
     city: infoValue($, "Location"),
@@ -358,6 +366,7 @@ async function enrichTournaments(items: TournamentListItem[]): Promise<Tournamen
         const info = await fetchTournamentInfo(item.id);
         result[index] = {
           ...item,
+          name: info.name.length > item.name.length ? info.name : item.name,
           dateFrom: info.dateFrom || item.dateFrom,
           dateTo: info.dateTo || item.dateTo,
           city: info.city || item.city,
@@ -802,7 +811,7 @@ async function scrapePlayerTournamentHistory(
 ): Promise<PlayerTournamentItem[]> {
   const fromDate = normalizeDate(from) || new Date(new Date().getFullYear(), 0, 1).toISOString().slice(0, 10);
   const toDate = normalizeDate(to) || new Date().toISOString().slice(0, 10);
-  const tournaments = await scrapeTournamentList(fed, fromDate, toDate);
+  const tournaments = await scrapeTournamentList(fed, fromDate, toDate, "0", false);
   const limited = tournaments.slice(0, 80);
   const found: PlayerTournamentItem[] = [];
   const targetName = normalizePlayerName(playerName);
@@ -820,7 +829,8 @@ async function scrapePlayerTournamentHistory(
     }
   }));
 
-  return found.sort((a, b) => (b.dateFrom || "").localeCompare(a.dateFrom || ""));
+  const enriched = await enrichTournaments(found);
+  return enriched.sort((a, b) => (b.dateFrom || "").localeCompare(a.dateFrom || ""));
 }
 
 function normalizePlayerName(value: string): string {
