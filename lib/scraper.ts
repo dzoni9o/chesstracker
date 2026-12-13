@@ -8,6 +8,7 @@ import type {
   PlayerCard,
   PlayerResult,
   PlayerTournamentItem,
+  PlayerSearchHit,
 } from "./types";
 
 const BASE = "https://chess-results.com";
@@ -828,4 +829,62 @@ function normalizePlayerName(value: string): string {
 
 function findAnyHeader(headers: string[], wanted: string[]): number {
   return headers.findIndex((header) => wanted.includes(normalizeHeaderLabel(header)));
+}
+
+// ─── Pretraga igrača po imenu i prezimenu ───────────────────────────────────
+//
+//  URL: https://chess-results.com/SpielerSuche.aspx?lan=1 (WebForms POST)
+//  Kolone rezultata: Name | ID | FideID | Club/City | FED | Tournament | End-Date | Rk. | Rd. | n
+
+export async function searchPlayers(
+  lastName: string,
+  firstName = "",
+  fed = ""
+): Promise<PlayerSearchHit[]> {
+  const initial = await fetchHtmlResponse(BASE + "/SpielerSuche.aspx?lan=1");
+  const body = buildWebFormsParams(cheerio.load(initial.html));
+
+  body.set("__EVENTTARGET", "");
+  body.set("__EVENTARGUMENT", "");
+  body.set("ctl00$P1$txt_nachname", lastName.trim());
+  body.set("ctl00$P1$txt_vorname", firstName.trim());
+  body.set("ctl00$P1$txt_FED", fed.trim().toUpperCase());
+  body.set("ctl00$P1$cb_suchen", "Search");
+
+  const html = await fetchHtml(initial.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Referer: initial.url },
+    body,
+  });
+
+  const $ = cheerio.load(html);
+  const hits: PlayerSearchHit[] = [];
+
+  $("tr").each((_, row) => {
+    const cells = $(row).children("td");
+    if (cells.length < 10) return;
+
+    const playerLink = $(cells[0]).find("a").attr("href") || "";
+    const tournamentLink = $(cells[5]).find("a");
+    const tournamentId = extractTnrId(tournamentLink.attr("href") || "") || extractTnrId(playerLink);
+    const snr = parseInt(playerLink.match(/snr=(\d+)/i)?.[1] || "0", 10);
+    if (!tournamentId || !snr) return;
+
+    const text = (index: number) => $(cells[index]).text().replace(/\s+/g, " ").trim();
+    hits.push({
+      name: text(0),
+      fideId: text(2) === "0" ? "" : text(2),
+      club: text(3),
+      fed: text(4),
+      tournamentId,
+      tournamentName: tournamentLink.attr("title")?.trim() || text(5),
+      endDate: normalizeChessResultsDate(text(6)),
+      snr,
+      rank: parseInt(text(7), 10) || 0,
+      rounds: parseInt(text(8), 10) || 0,
+      players: parseInt(text(9), 10) || 0,
+    });
+  });
+
+  return hits.sort((a, b) => b.endDate.localeCompare(a.endDate));
 }

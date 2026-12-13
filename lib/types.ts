@@ -103,3 +103,19 @@ export interface PlayerCard {
 export type ApiResponse<T> =
   | { ok: true; data: T }
   | { ok: false; error: string };
+
+// ─── Pretraga igrača ────────────────────────────────────────────────────────
+
+export interface PlayerSearchHit {
+  name: string;
+  fideId: string;
+  club: string;
+  fed: string;
+  tournamentId: string;
+  tournamentName: string;
+  endDate: string;      // "YYYY-MM-DD"
+  snr: number;          // startni broj igrača u turniru
+  rank: number;         // plasman
+  rounds: number;
+  players: number;
+}
