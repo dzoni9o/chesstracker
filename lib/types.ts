@@ -9,6 +9,8 @@ export interface TournamentListItem {
   country: string;    // "SRB"
   rounds: number;
   players: number;
+  timeControl?: string; // "St" | "Rp" | "Bz" (standard / rapid / blitz)
+  lastUpdate?: string;  // npr. "9 Minutes" (koliko davno je turnir ažuriran)
 }
 
 export interface TournamentDetail {

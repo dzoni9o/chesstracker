@@ -261,55 +261,116 @@ export async function scrapeTournamentList(
   const tournaments: TournamentListItem[] = [];
   const seen = new Set<string>();
 
+  // Red na fed.aspx ima tačno 3 kolone: Br. | Naziv turnira (link) | <small>St</small> 9 Minutes
+  // Datumi, mesto, broj kola i igrača NISU na ovoj stranici — dopunjavamo ih sa stranice turnira.
   $("a[href]").each((_, el) => {
     const href = $(el).attr("href") || "";
     const id = extractTnrId(href);
     if (!id || seen.has(id)) return;
 
-    const text = $(el).text().trim();
-    if (!text || text.length < 4) return;
+    const name = $(el).text().replace(/\s+/g, " ").trim();
+    if (!name || name.length < 4) return;
     if (href.includes("art=") || href.includes("fed.aspx") || href.includes("Default.aspx")) return;
 
-    const row = $(el).closest("tr");
-    const cells = row.find("td");
-    let dateFrom = "";
-    let dateTo = "";
-    let city = "";
-    let rounds = 0;
-    let players = 0;
-
-    cells.each((i, td) => {
-      const val = $(td).text().trim();
-      if (/^\d{2}\.\d{2}\.\d{4}$/.test(val) && !dateFrom) {
-        dateFrom = val.split(".").reverse().join("-");
-      } else if (/^\d{2}\.\d{2}\.\d{4}$/.test(val) && dateFrom) {
-        dateTo = val.split(".").reverse().join("-");
-      } else if (/^\d+$/.test(val) && !rounds && parseInt(val) > 0 && parseInt(val) < 30) {
-        rounds = parseInt(val);
-      } else if (/^\d+$/.test(val) && rounds && parseInt(val) > 4) {
-        players = parseInt(val);
-      } else if (!city && val.length > 2 && !/^\d/.test(val) && val !== text) {
-        city = val;
-      }
-    });
-
-    const inferredDate = dateFrom || extractDateFromText(text);
-    if (!dateInRange(inferredDate, from, to)) return;
+    const cells = $(el).closest("tr").find("td");
+    const statusCell = cells.last();
+    const timeControl = statusCell.find("small").first().text().trim();
+    const lastUpdate = statusCell.clone().children().remove().end().text().replace(/\s+/g, " ").trim();
 
     seen.add(id);
     tournaments.push({
       id,
-      name: text,
-      dateFrom: inferredDate,
-      dateTo,
-      city,
+      name,
+      dateFrom: extractDateFromText(name),
+      dateTo: "",
+      city: "",
       country: fed,
-      rounds,
-      players,
+      rounds: 0,
+      players: 0,
+      timeControl,
+      lastUpdate,
     });
   });
 
-  return tournaments.slice(0, 50);
+  const enriched = await enrichTournaments(tournaments.slice(0, 50));
+  return enriched.filter((t) => dateInRange(t.dateFrom, from, to));
+}
+
+// ─── Info sa stranice turnira (datum, mesto, kola, igrači) ──────────────────
+
+interface TournamentInfo {
+  dateFrom: string;
+  dateTo: string;
+  city: string;
+  rounds: number;
+  players: number;
+}
+
+const INFO_TTL = 10 * 60_000;
+const INFO_CONCURRENCY = 10;
+const infoCache = new Map<string, { at: number; info: TournamentInfo }>();
+
+function infoValue($: cheerio.CheerioAPI, label: string): string {
+  const labelCell = $("td.CR")
+    .filter((_, el) => $(el).text().trim().toLowerCase() === label.toLowerCase())
+    .first();
+  return labelCell.next("td").text().replace(/\s+/g, " ").trim();
+}
+
+function parseTournamentInfo($: cheerio.CheerioAPI): TournamentInfo {
+  // "2026/12/17 to 2026/12/27" ili samo "2026/12/26"
+  const [rawFrom = "", rawTo = ""] = infoValue($, "Date").split(/\s+to\s+/i);
+  const dateFrom = normalizeChessResultsDate(rawFrom);
+  const dateTo = normalizeChessResultsDate(rawTo) || dateFrom;
+
+  // Startna lista: tabela .CRs1, prvi red je zaglavlje
+  const players = Math.max(0, $("table.CRs1").first().find("tr").length - 1);
+
+  return {
+    dateFrom,
+    dateTo,
+    city: infoValue($, "Location"),
+    rounds: parseInt(infoValue($, "Number of rounds"), 10) || 0,
+    players,
+  };
+}
+
+async function fetchTournamentInfo(tnr: string): Promise<TournamentInfo> {
+  const cached = infoCache.get(tnr);
+  if (cached && Date.now() - cached.at < INFO_TTL) return cached.info;
+
+  const html = await fetchHtml(`${BASE}/tnr${tnr}.aspx?lan=1&turdet=YES`);
+  const info = parseTournamentInfo(cheerio.load(html));
+  infoCache.set(tnr, { at: Date.now(), info });
+  return info;
+}
+
+async function enrichTournaments(items: TournamentListItem[]): Promise<TournamentListItem[]> {
+  const result = [...items];
+  let next = 0;
+
+  const worker = async () => {
+    while (next < result.length) {
+      const index = next++;
+      const item = result[index];
+      try {
+        const info = await fetchTournamentInfo(item.id);
+        result[index] = {
+          ...item,
+          dateFrom: info.dateFrom || item.dateFrom,
+          dateTo: info.dateTo || item.dateTo,
+          city: info.city || item.city,
+          rounds: info.rounds || item.rounds,
+          players: info.players || item.players,
+        };
+      } catch {
+        // Ako jedan turnir ne uspe, ostavi osnovne podatke iz liste
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: INFO_CONCURRENCY }, worker));
+  return result;
 }
 
 export async function scrapeTournamentDetail(
@@ -317,7 +378,10 @@ export async function scrapeTournamentDetail(
   fed: string
 ): Promise<TournamentDetail> {
   const url = `${BASE}/tnr${tnr}.aspx?lan=1&art=2&fed=${fed}`;
-  const html = await fetchHtml(url);
+  const [html, info] = await Promise.all([
+    fetchHtml(url),
+    fetchTournamentInfo(tnr).catch(() => null),
+  ]);
   const $ = cheerio.load(html);
 
   // Ime turnira je u <title> ili u prvoj Ã„â€¡eliji info tabele
@@ -372,11 +436,11 @@ export async function scrapeTournamentDetail(
   return {
     id: tnr,
     name,
-    dateFrom,
-    dateTo,
-    city,
+    dateFrom: info?.dateFrom || dateFrom,
+    dateTo: info?.dateTo || dateTo,
+    city: info?.city || city,
     country: fed,
-    rounds: totalRounds,
+    rounds: Math.max(info?.rounds || 0, totalRounds),
     currentRound,
     lastUpdate,
     organizer,
